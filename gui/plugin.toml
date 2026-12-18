@@ -1,0 +1,8 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "screenshot-for-opencode-desktop"
+name = "Screenshot for OpenCode Desktop"
+version = "0.2.0"
+contract = "1.22"
+entry = "init.ts"
+description = "Capture a screen region, annotate it, and deliver it to the composer."
+capabilities = ["server-rpc", "embeds", "windows", "workspace-write"]
