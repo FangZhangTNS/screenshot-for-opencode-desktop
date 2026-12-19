@@ -18,10 +18,13 @@ declare global {
   }
 }
 
-function toBase64(bytes: Uint8Array): string {
-  let binary = ""
-  for (let index = 0; index < bytes.length; index += 1) binary += String.fromCharCode(bytes[index])
-  return btoa(binary)
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "")
+    reader.onerror = () => reject(reader.error ?? new Error("FileReader failed"))
+    reader.readAsDataURL(blob)
+  })
 }
 
 const pendingReplies = new Map<string, (value: unknown) => void>()
@@ -75,8 +78,7 @@ async function runEditor(payload: Payload): Promise<string | null> {
     copy: (value) => (bridge ? bridge.copy(value) : requestHost<boolean>("copy", value)),
   })
   if (!edited) return null
-  const bytes = new Uint8Array(await edited.arrayBuffer())
-  return `data:${edited.type || "image/jpeg"};base64,${toBase64(bytes)}`
+  return await blobToDataUrl(edited)
 }
 
 window.__shotRun = runEditor
@@ -118,4 +120,4 @@ const readyRetry = window.setInterval(() => {
   if (typeof window.opencode?.postMessage === "function") {
     window.opencode.postMessage({ type: "ready" })
   }
-}, 200)
+}, 30)

@@ -8,6 +8,11 @@ export const ScreenshotRpc = Rpc.define({
         type: "object",
         properties: {
           hideWindow: { type: "boolean" },
+          directClipboard: { type: "boolean" },
+          bx: { type: "number" },
+          by: { type: "number" },
+          bw: { type: "number" },
+          bh: { type: "number" },
         },
         additionalProperties: false,
       },
@@ -17,6 +22,9 @@ export const ScreenshotRpc = Rpc.define({
           kind: { type: "string" },
           base64: { type: "string" },
           text: { type: "string" },
+          directReady: { type: "boolean" },
+          focusedWindow: { type: "boolean" },
+          hwnd: { type: "string" },
         },
         required: ["kind", "base64", "text"],
         additionalProperties: false,
@@ -60,6 +68,51 @@ export const ScreenshotRpc = Rpc.define({
         type: "object",
         properties: { ok: { type: "boolean" } },
         required: ["ok"],
+        additionalProperties: false,
+      },
+    },
+    preparePaste: {
+      input: {
+        type: "object",
+        properties: {
+          dataUrl: { type: "string" },
+          bx: { type: "number" },
+          by: { type: "number" },
+          bw: { type: "number" },
+          bh: { type: "number" },
+        },
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          ok: { type: "boolean" },
+          focusedWindow: { type: "boolean" },
+          hwnd: { type: "string" },
+        },
+        required: ["ok", "focusedWindow", "hwnd"],
+        additionalProperties: false,
+      },
+    },
+    sendPaste: {
+      input: {
+        type: "object",
+        properties: {
+          hwnd: { type: "string" },
+          bx: { type: "number" },
+          by: { type: "number" },
+          bw: { type: "number" },
+          bh: { type: "number" },
+        },
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          ok: { type: "boolean" },
+          reason: { type: "string" },
+        },
+        required: ["ok", "reason"],
         additionalProperties: false,
       },
     },

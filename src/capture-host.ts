@@ -5,20 +5,47 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { isWin11, isWindows, lang, MAX_IMAGE_DIM, MSG, snipTool, TEMP_FILES } from "./screenshot/capture"
 import { readShotSettings, type ShotSettings, writeShotSettings } from "./screenshot/settings"
+import { runNativeHelper } from "./win-helper"
 
 export type CaptureKind = "ok" | "cancelled" | "timedOut" | "busy" | "failed"
+
+export interface WindowBoundsHint {
+  bx?: number
+  by?: number
+  bw?: number
+  bh?: number
+}
+
+export interface CaptureOptions extends WindowBoundsHint {
+  hideWindow?: boolean
+  directClipboard?: boolean
+}
 
 export interface CaptureResult {
   kind: CaptureKind
   base64: string
   text: string
+  directReady?: boolean
+  focusedWindow?: boolean
+  hwnd?: string
+}
+
+export interface PreparePasteResult {
+  ok: boolean
+  focusedWindow: boolean
+  hwnd: string
+}
+
+export interface SendPasteResult {
+  ok: boolean
+  reason: string
 }
 
 const REGION_TIMEOUT_MS = 60_000
-const POLL_MS = 60
+const POLL_MS = 30
 const HELPER_READY_TIMEOUT_MS = 6_000
-const READY_FINAL_CHECK_MS = 250
-const COPY_TIMEOUT_MS = 15_000
+const READY_FINAL_CHECK_MS = 200
+const COPY_TIMEOUT_MS = 10_000
 const MAX_CAPTURE_BYTES = 40 * 1024 * 1024
 const CAPTURE_JPEG_QUALITY = 90
 const RUNTIME_DIR_NAME = "screenshot-for-opencode-desktop"
@@ -56,6 +83,14 @@ function psEscape(p: string): string {
   return p.replace(/'/g, "''")
 }
 
+function sanitizeBounds(bounds?: WindowBoundsHint): [number, number, number, number] {
+  const x = typeof bounds?.bx === "number" && Number.isFinite(bounds.bx) ? Math.round(bounds.bx) : 0
+  const y = typeof bounds?.by === "number" && Number.isFinite(bounds.by) ? Math.round(bounds.by) : 0
+  const w = typeof bounds?.bw === "number" && Number.isFinite(bounds.bw) ? Math.round(bounds.bw) : 0
+  const h = typeof bounds?.bh === "number" && Number.isFinite(bounds.bh) ? Math.round(bounds.bh) : 0
+  return [x, y, w, h]
+}
+
 function readCaptureBuffer(filePath: string): Buffer | "too-large" | null {
   try {
     const stat = fs.statSync(filePath)
@@ -67,49 +102,8 @@ function readCaptureBuffer(filePath: string): Buffer | "too-large" | null {
   }
 }
 
-function runDesktopWindowAction(action: "minimize" | "restore"): Promise<void> {
-  if (!isWindows()) return Promise.resolve()
-  const script =
-    action === "minimize"
-      ? [
-          "Add-Type -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);' -Name OcShotWin -Namespace OcShot -ErrorAction SilentlyContinue",
-          "Get-Process opencode-desktop -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } | ForEach-Object { [void][OcShot.OcShotWin]::ShowWindow($_.MainWindowHandle, 6) }",
-        ].join("; ")
-      : [
-          "Add-Type -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow); [DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr hWnd);' -Name OcShotWin2 -Namespace OcShot -ErrorAction SilentlyContinue",
-          "Get-Process opencode-desktop -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } | ForEach-Object { [void][OcShot.OcShotWin2]::ShowWindow($_.MainWindowHandle, 9); [void][OcShot.OcShotWin2]::SetForegroundWindow($_.MainWindowHandle) }",
-        ].join("; ")
-  return new Promise((resolve) => {
-    const proc = child.spawn(powershellPath(), ["-NoProfile", "-NonInteractive", "-Command", script], {
-      windowsHide: true,
-      stdio: "ignore",
-    })
-    const timer = setTimeout(() => {
-      try {
-        proc.kill()
-      } catch {}
-      resolve()
-    }, 3000)
-    proc.on("error", () => {
-      clearTimeout(timer)
-      resolve()
-    })
-    proc.on("close", () => {
-      clearTimeout(timer)
-      resolve()
-    })
-  })
-}
-
-export async function captureRegion(hideWindow = false): Promise<CaptureResult> {
+async function captureRegionPowerShellFallback(hideWindow: boolean): Promise<CaptureResult> {
   const messages = MSG[lang()]
-  if (capturing) {
-    return { kind: "busy", base64: "", text: messages.busy }
-  }
-  if (!isWindows()) {
-    return { kind: "failed", base64: "", text: messages.unsupported }
-  }
-
   const ps = powershellPath()
   const imagePath = instancePath("screenshot-image.jpg")
   const helperPath = instancePath(TEMP_FILES.helper)
@@ -128,7 +122,6 @@ export async function captureRegion(hideWindow = false): Promise<CaptureResult> 
     } catch {}
   }
 
-  capturing = true
   try {
     for (const p of [imagePath, `${imagePath}.part`, readyPath]) {
       try {
@@ -223,7 +216,7 @@ export async function captureRegion(hideWindow = false): Promise<CaptureResult> 
 
     helper = child.spawn(
       ps,
-      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helperPath],
+      ["-STA", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helperPath],
       { windowsHide: true, stdio: "ignore" },
     )
     helper.on("error", (err) => {
@@ -241,11 +234,7 @@ export async function captureRegion(hideWindow = false): Promise<CaptureResult> 
     }
     if (!spawnError && !fs.existsSync(readyPath)) await sleep(READY_FINAL_CHECK_MS)
 
-    if (hideWindow) {
-      await runDesktopWindowAction("minimize")
-      await sleep(220)
-    }
-
+    void hideWindow
     const win11 = isWin11()
     tool = child.spawn(
       win11 ? LAUNCHER_WIN11 : snipTool(),
@@ -277,11 +266,7 @@ export async function captureRegion(hideWindow = false): Promise<CaptureResult> 
       if (buf === "too-large") return { kind: "failed", base64: "", text: messages.captureTooLarge }
       if (!buf) return { kind: "failed", base64: "", text: messages.captureUnreadable }
       if (buf.length === 0) return { kind: "failed", base64: "", text: messages.emptyImage }
-      return {
-        kind: "ok",
-        base64: buf.toString("base64"),
-        text: messages.regionOk,
-      }
+      return { kind: "ok", base64: buf.toString("base64"), text: messages.regionOk }
     }
 
     const code = helper.exitCode
@@ -292,10 +277,104 @@ export async function captureRegion(hideWindow = false): Promise<CaptureResult> 
   } finally {
     stopProc(helper)
     stopProc(tool)
-    if (hideWindow) {
-      await runDesktopWindowAction("restore")
-    }
     for (const p of [imagePath, `${imagePath}.part`, readyPath, helperPath]) {
+      try {
+        fs.unlinkSync(p)
+      } catch {}
+    }
+  }
+}
+
+export async function captureRegion(options?: CaptureOptions | boolean): Promise<CaptureResult> {
+  const opts: CaptureOptions = typeof options === "boolean" ? { hideWindow: options } : (options ?? {})
+  const hideWindow = Boolean(opts.hideWindow)
+  const directClipboard = Boolean(opts.directClipboard)
+  const messages = MSG[lang()]
+  if (capturing) {
+    return { kind: "busy", base64: "", text: messages.busy }
+  }
+  if (!isWindows()) {
+    return { kind: "failed", base64: "", text: messages.unsupported }
+  }
+
+  const imagePath = instancePath("screenshot-image.jpg")
+  const [bx, by, bw, bh] = sanitizeBounds(opts)
+
+  capturing = true
+  try {
+    for (const p of [imagePath, `${imagePath}.part`]) {
+      try {
+        fs.unlinkSync(p)
+      } catch {}
+    }
+
+    const launchMode = isWin11() ? "win11" : "win10"
+    const exe = snipTool()
+    const cmd = [
+      "CAPTURE",
+      imagePath,
+      String(MAX_IMAGE_DIM),
+      String(CAPTURE_JPEG_QUALITY),
+      String(REGION_TIMEOUT_MS),
+      hideWindow ? "1" : "0",
+      directClipboard ? "1" : "0",
+      String(bx),
+      String(by),
+      String(bw),
+      String(bh),
+      launchMode,
+      exe,
+    ].join("\t")
+
+    const reply = await runNativeHelper(cmd, REGION_TIMEOUT_MS + 5_000)
+    if (reply === null) {
+      return await captureRegionPowerShellFallback(hideWindow)
+    }
+
+    const parts = reply.split("\t")
+    if (parts[0] === "CANCELLED") {
+      return { kind: "cancelled", base64: "", text: messages.cancelled }
+    }
+    if (parts[0] === "TIMEOUT") {
+      return { kind: "timedOut", base64: "", text: messages.timedOut }
+    }
+    if (parts[0] === "ERR") {
+      if (parts[1] === "TOOL_LAUNCH") {
+        return { kind: "failed", base64: "", text: messages.toolMissing }
+      }
+      return { kind: "failed", base64: "", text: messages.helperFailed }
+    }
+    if (parts[0] === "OK") {
+      const mode = parts[1]
+      const focusedWindow = parts[2] === "1"
+      const hwnd = parts[3] || "0"
+      if (mode === "DIRECT") {
+        return {
+          kind: "ok",
+          base64: "",
+          text: messages.regionOk,
+          directReady: true,
+          focusedWindow,
+          hwnd,
+        }
+      }
+      const buf = readCaptureBuffer(imagePath)
+      if (buf === "too-large") return { kind: "failed", base64: "", text: messages.captureTooLarge }
+      if (!buf) return { kind: "failed", base64: "", text: messages.captureUnreadable }
+      if (buf.length === 0) return { kind: "failed", base64: "", text: messages.emptyImage }
+      return {
+        kind: "ok",
+        base64: buf.toString("base64"),
+        text: messages.regionOk,
+        directReady: false,
+        focusedWindow,
+        hwnd,
+      }
+    }
+
+    return { kind: "failed", base64: "", text: messages.helperFailed }
+  } finally {
+    for (const p of [imagePath, `${imagePath}.part`]) {
       try {
         fs.unlinkSync(p)
       } catch {}
@@ -313,65 +392,16 @@ function decodeDataUrl(dataUrl: string): { ext: string; bytes: Buffer } | null {
   return { ext, bytes }
 }
 
-export async function copyImageToClipboard(dataUrl: string): Promise<boolean> {
-  if (!isWindows()) return false
-  const decoded = decodeDataUrl(dataUrl)
-  if (!decoded) return false
-
-  const file = path.join(runtimeDir(), `${TEMP_FILES.copyStem}-${Date.now()}-${crypto.randomBytes(2).toString("hex")}.${decoded.ext}`)
-  try {
-    fs.writeFileSync(file, decoded.bytes)
-    const script = [
-      "Add-Type -AssemblyName System.Windows.Forms",
-      "Add-Type -AssemblyName System.Drawing",
-      `$img = [System.Drawing.Image]::FromFile('${psEscape(file)}')`,
-      "[System.Windows.Forms.Clipboard]::SetImage($img)",
-      "$img.Dispose()",
-    ].join("; ")
-
-    return await new Promise<boolean>((resolve) => {
-      const proc = child.spawn(powershellPath(), ["-STA", "-NoProfile", "-NonInteractive", "-Command", script], {
-        windowsHide: true,
-        stdio: "ignore",
-      })
-      let settled = false
-      const finish = (ok: boolean) => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        resolve(ok)
-      }
-      const timer = setTimeout(() => {
-        try {
-          proc.kill()
-        } catch {}
-        finish(false)
-      }, COPY_TIMEOUT_MS)
-      proc.on("error", () => finish(false))
-      proc.on("close", (code) => finish((code ?? 1) === 0))
-    })
-  } catch {
-    return false
-  } finally {
-    try {
-      fs.unlinkSync(file)
-    } catch {}
-  }
-}
-
-export async function pasteClipboardToDesktop(): Promise<boolean> {
-  if (!isWindows()) return false
+async function copyFilePowerShellFallback(file: string): Promise<boolean> {
   const script = [
     "Add-Type -AssemblyName System.Windows.Forms",
-    "Add-Type -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr hWnd); [DllImport(\"user32.dll\")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);' -Name OcShotPaste -Namespace OcShot -ErrorAction SilentlyContinue",
-    "$p = Get-Process opencode-desktop -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } | Select-Object -First 1",
-    "if (-not $p) { exit 1 }",
-    "[void][OcShot.OcShotPaste]::ShowWindow($p.MainWindowHandle, 9)",
-    "[void][OcShot.OcShotPaste]::SetForegroundWindow($p.MainWindowHandle)",
-    "Start-Sleep -Milliseconds 150",
-    "[System.Windows.Forms.SendKeys]::SendWait('^v')",
+    "Add-Type -AssemblyName System.Drawing",
+    `$img = [System.Drawing.Image]::FromFile('${psEscape(file)}')`,
+    "[System.Windows.Forms.Clipboard]::SetImage($img)",
+    "$img.Dispose()",
   ].join("; ")
-  return new Promise<boolean>((resolve) => {
+
+  return await new Promise<boolean>((resolve) => {
     const proc = child.spawn(powershellPath(), ["-STA", "-NoProfile", "-NonInteractive", "-Command", script], {
       windowsHide: true,
       stdio: "ignore",
@@ -388,10 +418,113 @@ export async function pasteClipboardToDesktop(): Promise<boolean> {
         proc.kill()
       } catch {}
       finish(false)
-    }, 4000)
+    }, COPY_TIMEOUT_MS)
     proc.on("error", () => finish(false))
     proc.on("close", (code) => finish((code ?? 1) === 0))
   })
+}
+
+export async function copyImageToClipboard(dataUrl: string): Promise<boolean> {
+  if (!isWindows()) return false
+  const decoded = decodeDataUrl(dataUrl)
+  if (!decoded) return false
+
+  const file = path.join(
+    runtimeDir(),
+    `${TEMP_FILES.copyStem}-${Date.now()}-${crypto.randomBytes(2).toString("hex")}.${decoded.ext}`,
+  )
+  try {
+    fs.writeFileSync(file, decoded.bytes)
+    const reply = await runNativeHelper(`COPY\t${file}`, COPY_TIMEOUT_MS)
+    if (reply !== null) {
+      return reply === "OK"
+    }
+    return await copyFilePowerShellFallback(file)
+  } catch {
+    return false
+  } finally {
+    try {
+      fs.unlinkSync(file)
+    } catch {}
+  }
+}
+
+export async function preparePasteToDesktop(
+  input?: WindowBoundsHint & { dataUrl?: string },
+): Promise<PreparePasteResult> {
+  if (!isWindows()) return { ok: false, focusedWindow: false, hwnd: "0" }
+  const [bx, by, bw, bh] = sanitizeBounds(input)
+
+  let tempFile: string | null = null
+  try {
+    if (input?.dataUrl) {
+      const decoded = decodeDataUrl(input.dataUrl)
+      if (!decoded) return { ok: false, focusedWindow: false, hwnd: "0" }
+      tempFile = path.join(
+        runtimeDir(),
+        `${TEMP_FILES.copyStem}-${Date.now()}-${crypto.randomBytes(2).toString("hex")}.${decoded.ext}`,
+      )
+      fs.writeFileSync(tempFile, decoded.bytes)
+    }
+
+    const reply = await runNativeHelper(
+      ["PREPARE_PASTE", tempFile ?? "-", String(bx), String(by), String(bw), String(bh)].join("\t"),
+      COPY_TIMEOUT_MS,
+    )
+    if (reply === null) {
+      if (tempFile) {
+        const copied = await copyFilePowerShellFallback(tempFile)
+        return { ok: copied, focusedWindow: false, hwnd: "0" }
+      }
+      return { ok: true, focusedWindow: false, hwnd: "0" }
+    }
+
+    const parts = reply.split("\t")
+    if (parts[0] === "OK") {
+      return {
+        ok: true,
+        focusedWindow: parts[1] === "1",
+        hwnd: parts[2] || "0",
+      }
+    }
+    return { ok: false, focusedWindow: false, hwnd: "0" }
+  } catch {
+    return { ok: false, focusedWindow: false, hwnd: "0" }
+  } finally {
+    if (tempFile) {
+      try {
+        fs.unlinkSync(tempFile)
+      } catch {}
+    }
+  }
+}
+
+export async function sendPasteToDesktop(
+  input?: WindowBoundsHint & { hwnd?: string },
+): Promise<SendPasteResult> {
+  if (!isWindows()) return { ok: false, reason: "unsupported" }
+  const [bx, by, bw, bh] = sanitizeBounds(input)
+  const hwnd = input?.hwnd && /^[0-9A-Fa-f]+$/.test(input.hwnd) ? input.hwnd : "0"
+
+  const reply = await runNativeHelper(
+    ["SEND_PASTE", hwnd, String(bx), String(by), String(bw), String(bh)].join("\t"),
+    4_000,
+  )
+  if (reply === null) {
+    return { ok: false, reason: "helper_unavailable" }
+  }
+  const parts = reply.split("\t")
+  if (parts[0] === "OK") {
+    return { ok: true, reason: "sent" }
+  }
+  return { ok: false, reason: parts[1] || "failed" }
+}
+
+export async function pasteClipboardToDesktop(): Promise<boolean> {
+  const prep = await preparePasteToDesktop({})
+  if (!prep.ok || !prep.focusedWindow) return false
+  const sent = await sendPasteToDesktop({ hwnd: prep.hwnd })
+  return sent.ok
 }
 
 export function saveTempImage(dataUrl: string): string {

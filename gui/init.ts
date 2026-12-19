@@ -14,6 +14,20 @@ interface CaptureReply {
   kind: string
   base64: string
   text: string
+  directReady?: boolean
+  focusedWindow?: boolean
+  hwnd?: string
+}
+
+interface PreparePasteReply {
+  ok: boolean
+  focusedWindow: boolean
+  hwnd: string
+}
+
+interface SendPasteReply {
+  ok: boolean
+  reason: string
 }
 
 const DEFAULT_SETTINGS: ShotSettings = {
@@ -77,6 +91,7 @@ function timestampName(ext: string): string {
 
 export default plugin.defineWindow((ctx) => {
   const Server = ctx.GetService("Server")
+  const Browser = ctx.GetService("Browser")
   const Composer = ctx.GetService("Composer")
   const Commands = ctx.GetService("Commands")
   const Popover = ctx.GetService("Popover")
@@ -188,24 +203,69 @@ export default plugin.defineWindow((ctx) => {
     return ok ? "saved" : "cancelled"
   }
 
+  function parentBoundsPayload(): { bx?: number; by?: number; bw?: number; bh?: number } {
+    const b = Windows.ParentBounds()
+    if (!b) return {}
+    return { bx: b.x, by: b.y, bw: b.width, bh: b.height }
+  }
+
+  async function waitForComposerFocus(maxMs: number): Promise<boolean> {
+    if (!Composer.Active()) return false
+    Composer.Focus()
+    if (Composer.Focused()) return true
+    const step = 0.015
+    const maxSteps = Math.max(1, Math.ceil(maxMs / 15))
+    for (let i = 1; i <= maxSteps; i++) {
+      await task.wait(step)
+      if (Composer.Focused()) return true
+      if (i === 4 || i === 10 || i === 18) {
+        Composer.Focus()
+      }
+    }
+    return Composer.Focused()
+  }
+
+  async function focusComposerAndPaste(preferredHwnd?: string) {
+    if (!Composer.Active()) {
+      Toast.Success(tr("toastCopied"))
+      return
+    }
+    const bounds = parentBoundsPayload()
+    const focusedComposer = await waitForComposerFocus(420)
+    if (!focusedComposer) {
+      // Re-assert OS foreground once in case a closing window or snip overlay stole focus.
+      const rePrep = await callRpc<PreparePasteReply>("preparePaste", bounds)
+      if (!rePrep?.ok || !rePrep.focusedWindow) {
+        Toast.Success(tr("toastCopied"))
+        return
+      }
+      preferredHwnd = rePrep.hwnd || preferredHwnd
+      await waitForComposerFocus(240)
+    }
+
+    const sent = await callRpc<SendPasteReply>("sendPaste", {
+      hwnd: preferredHwnd || "0",
+      ...bounds,
+    })
+    if (sent?.ok) {
+      Toast.Success(tr("toastAttached"))
+      return
+    }
+    Toast.Success(tr("toastCopied"))
+  }
+
   async function deliverImage(dataUrl: string) {
-    const copyRes = await callRpc<{ ok?: boolean }>("copyImage", { dataUrl })
-    if (!copyRes?.ok) {
+    const bounds = parentBoundsPayload()
+    const prep = await callRpc<PreparePasteReply>("preparePaste", { dataUrl, ...bounds })
+    if (!prep?.ok) {
       Toast.Error(tr("toastFailed"))
       return
     }
-
-    if (Composer.Active()) {
-      Composer.Focus()
-      await task.wait(0.15)
-      const pasted = await callRpc<{ ok?: boolean }>("pasteToDesktop", {})
-      if (pasted?.ok) {
-        Toast.Success(tr("toastAttached"))
-        return
-      }
+    if (!prep.focusedWindow) {
+      Toast.Success(tr("toastCopied"))
+      return
     }
-
-    Toast.Success(tr("toastCopied"))
+    await focusComposerAndPaste(prep.hwnd)
   }
 
   async function openEditor(dataUrl: string) {
@@ -245,9 +305,21 @@ export default plugin.defineWindow((ctx) => {
     busy = true
     changed.Fire()
 
+    const directMode = settings.sendMode === "direct"
+    if (!directMode && Browser.Available()) {
+      try {
+        Browser.Prepare(60)
+      } catch {}
+    }
+
+    const bounds = parentBoundsPayload()
     task.spawn(async () => {
       try {
-        const result = await callRpc<CaptureReply>("region", { hideWindow: settings.hideWindow })
+        const result = await callRpc<CaptureReply>("region", {
+          hideWindow: settings.hideWindow,
+          directClipboard: directMode,
+          ...bounds,
+        })
         if (!result) {
           Toast.Error(tr("toastFailed"))
           return
@@ -256,12 +328,29 @@ export default plugin.defineWindow((ctx) => {
           Toast.Info(tr("toastCancelled"))
           return
         }
-        if (result.kind !== "ok" || !result.base64) {
+        if (result.kind !== "ok") {
+          Toast.Error(tr("toastFailed"), result.text || "")
+          return
+        }
+        if (directMode && result.directReady) {
+          if (result.focusedWindow) {
+            await focusComposerAndPaste(result.hwnd)
+          } else {
+            const prep = await callRpc<PreparePasteReply>("preparePaste", bounds)
+            if (prep?.ok && prep.focusedWindow) {
+              await focusComposerAndPaste(prep.hwnd)
+            } else {
+              Toast.Success(tr("toastCopied"))
+            }
+          }
+          return
+        }
+        if (!result.base64) {
           Toast.Error(tr("toastFailed"), result.text || "")
           return
         }
         const dataUrl = `data:image/jpeg;base64,${result.base64}`
-        if (settings.sendMode === "direct") {
+        if (directMode) {
           await deliverImage(dataUrl)
         } else {
           await openEditor(dataUrl)
